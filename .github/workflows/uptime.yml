@@ -1,0 +1,68 @@
+name: uptime
+
+# Внешний аптайм-монитор домашних продов. Подробности — README.md.
+on:
+  workflow_dispatch:
+    inputs:
+      fake_down:
+        description: "Тест: подстрока URL или all — считать лежащим (пусто = обычная проверка)"
+        default: ""
+      heartbeat:
+        description: "Прислать «монитор жив»"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write   # состояние — ветка state
+  actions: write    # еженедельное «enable», чтобы GitHub не усыпил расписание
+
+concurrency:
+  group: uptime
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      MODE: ${{ (github.event.schedule == '2 7 * * 1' || inputs.heartbeat) && 'heartbeat' || 'check' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Состояние прошлого прогона
+        run: |
+          mkdir -p state
+          if git fetch -q --depth=1 origin +refs/heads/state:refs/remotes/origin/state 2>/dev/null; then
+            git show origin/state:status > state/status 2>/dev/null || true
+          fi
+          cat state/status 2>/dev/null || echo "(состояния нет — первый прогон)"
+
+      - name: Проверка продов
+        env:
+          FAKE_DOWN: ${{ inputs.fake_down }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          MAX_BOT_TOKEN: ${{ secrets.MAX_BOT_TOKEN }}
+          MAX_USER_ID: ${{ secrets.MAX_USER_ID }}
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+        run: ./check.sh
+
+      - name: Сохранить состояние в ветку state
+        if: always()
+        run: |
+          [ -f state/status ] || exit 0
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          tree=$(printf '100644 blob %s\tstatus\n' "$(git hash-object -w state/status)" | git mktree)
+          parent=$(git rev-parse -q --verify refs/remotes/origin/state || true)
+          if [ -n "$parent" ] && [ "$(git rev-parse "$parent^{tree}")" = "$tree" ] && [ "$MODE" != heartbeat ]; then
+            echo "состояние не изменилось"; exit 0
+          fi
+          commit=$(git commit-tree "$tree" ${parent:+-p "$parent"} -m "uptime $MODE $(date -u +%FT%TZ)")
+          git push -q origin "$commit:refs/heads/state"
+
+      - name: Не дать GitHub усыпить расписание (60 дней без активности)
+        if: env.MODE == 'heartbeat'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/${{ github.repository }}/actions/workflows/uptime.yml/enable"
